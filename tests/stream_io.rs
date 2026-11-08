@@ -745,3 +745,60 @@ fn writable_stream_is_flushed_on_drop() {
     drop(StreamIo::from_write(FlushTracker(Arc::clone(&flushed))).unwrap());
     assert!(flushed.load(Ordering::SeqCst));
 }
+
+#[test]
+fn a_caller_opened_context_reads_its_streams_before_the_probe_and_honours_the_cancel() {
+    ffmpeg_next::init().unwrap();
+    use ffmpeg_next::ffi;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // The two steps `input_from_stream_with_interrupt` runs in one call, taken
+    // apart: the caller allocates the context, installs the interrupt on both
+    // the context and the `StreamIo`, opens the header, reads a stream's
+    // parameters as the header states them, and only then probes. The mirrored
+    // callback must still cancel the custom I/O afterwards.
+    let token = Arc::new(AtomicBool::new(false));
+    let cb_token = Arc::clone(&token);
+    let interrupt =
+        ffmpeg_next::util::interrupt::new(Box::new(move || cb_token.load(Ordering::SeqCst)));
+    let mut io = StreamIo::from_read_seek(Cursor::new(tiny_wav(2_000_000))).unwrap();
+    let mut input = unsafe {
+        let mut ps = ffi::avformat_alloc_context();
+        assert!(!ps.is_null());
+        (*ps).interrupt_callback = interrupt.interrupt;
+        // SAFETY: the guard that owns the callback goes to the `Input` below
+        // with the `StreamIo`, which drops first.
+        io.set_interrupt(interrupt.interrupt);
+        (*ps).pb = io.as_mut_ptr();
+        (*ps).flags |= ffi::AVFMT_FLAG_CUSTOM_IO;
+        assert_eq!(
+            ffi::avformat_open_input(
+                &mut ps,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut()
+            ),
+            0
+        );
+        assert_eq!((*ps).nb_streams, 1);
+        let header = &*(**(*ps).streams).codecpar;
+        assert_eq!(header.sample_rate, 8000);
+        assert!(ffi::avformat_find_stream_info(ps, std::ptr::null_mut()) >= 0);
+        Input::wrap_with_custom_io_and_interrupt(ps, io, interrupt.guard)
+    };
+    assert_eq!(input.streams().count(), 1);
+
+    token.store(true, Ordering::SeqCst);
+    let err = loop {
+        match ffmpeg_next::Packet::empty().read(&mut input) {
+            Ok(()) => continue,
+            Err(e) => break e,
+        }
+    };
+    assert_eq!(
+        err,
+        Error::Exit,
+        "the mirrored callback cancels the custom I/O"
+    );
+}

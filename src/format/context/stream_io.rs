@@ -28,7 +28,8 @@ const DEFAULT_BUFFER_SIZE: usize = 32768;
 /// no retry layer for custom I/O, so the first `WouldBlock`/`TimedOut` error
 /// poisons the context. `Interrupted` is retried internally like FFmpeg's own
 /// protocol layer retries EINTR. When the owning format context's
-/// `AVIOInterruptCB` (installed by `input_from_stream_with_interrupt`) is
+/// `AVIOInterruptCB` (installed by `input_from_stream_with_interrupt`, or by
+/// [`StreamIo::set_interrupt`] for a context the caller opens itself) is
 /// present, the callbacks poll it at the top of every attempt and return
 /// `AVERROR_EXIT` once it reports an abort. That poll is what lets a cancel
 /// abort even a stream that keeps returning data, and
@@ -222,7 +223,30 @@ impl StreamIo {
         })
     }
 
-    pub(crate) fn set_interrupt(&mut self, cb: ffi::AVIOInterruptCB) {
+    /// Installs `cb` as the interrupt callback the read, write and seek
+    /// callbacks poll at the top of every attempt, returning `AVERROR_EXIT`
+    /// once it reports an abort.
+    ///
+    /// FFmpeg's custom-I/O path never polls `AVFormatContext.interrupt_callback`
+    /// itself, so a format context opened over this `StreamIo` needs its
+    /// callback mirrored here too. [`input_from_stream_with_interrupt`] does
+    /// both; this is for a caller that allocates and opens the format context
+    /// itself, for example to read its streams between `avformat_open_input`
+    /// and `avformat_find_stream_info`.
+    ///
+    /// # Safety
+    ///
+    /// `cb.opaque` must stay valid, and `cb.callback` callable with it, for as
+    /// long as this `StreamIo` performs I/O. Handing `self` together with the
+    /// [`InterruptGuard`](crate::util::interrupt::InterruptGuard) that owns the
+    /// callback to [`Input::wrap_with_custom_io_and_interrupt`] satisfies this:
+    /// the `StreamIo` is dropped before the guard. On a failed open, before
+    /// that hand-off, drop the `StreamIo` first too, or rely on a read
+    /// `StreamIo` performing no I/O as it drops (only a write one flushes).
+    ///
+    /// [`input_from_stream_with_interrupt`]: crate::format::input_from_stream_with_interrupt
+    /// [`Input::wrap_with_custom_io_and_interrupt`]: crate::format::context::Input::wrap_with_custom_io_and_interrupt
+    pub unsafe fn set_interrupt(&mut self, cb: ffi::AVIOInterruptCB) {
         (self.set_interrupt_opaque)(unsafe { (*self.ptr).opaque }, cb);
     }
 

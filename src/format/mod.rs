@@ -274,7 +274,7 @@ pub fn input_from_stream(
     filename: Option<&str>,
     options: Option<Dictionary>,
 ) -> Result<context::Input, Error> {
-    input_from_stream_impl(custom_io, filename, options, None)
+    input_from_stream_impl(None, custom_io, filename, options)
 }
 
 /// Like [`input_from_stream`], with an interrupt callback FFmpeg polls to
@@ -295,10 +295,10 @@ where
     F: FnMut() -> bool + Send + 'static,
 {
     input_from_stream_impl(
+        Some(interrupt::new(Box::new(closure))),
         custom_io,
         filename,
         options,
-        Some(interrupt::new(Box::new(closure))),
     )
 }
 
@@ -313,11 +313,15 @@ where
 /// protocols' `retry_transfer_wrapper` — so the `StreamIo` read/write/seek
 /// callbacks poll the mirrored copy at the top of each attempt (see
 /// `StreamIo::set_interrupt`).
+///
+/// `interrupt` is the first parameter so that it drops last: on a failed open,
+/// where it is not handed on, `custom_io` still drops before the guard that
+/// owns the callback mirrored into it.
 fn input_from_stream_impl(
+    interrupt: Option<interrupt::Interrupt>,
     mut custom_io: context::StreamIo,
     filename: Option<&str>,
     options: Option<Dictionary>,
-    interrupt: Option<interrupt::Interrupt>,
 ) -> Result<context::Input, Error> {
     if custom_io.is_writable() {
         return Err(Error::Other { errno: EINVAL });
@@ -333,6 +337,11 @@ fn input_from_stream_impl(
         }
         if let Some(ref it) = interrupt {
             (*ps).interrupt_callback = it.interrupt;
+            // The `StreamIo` drops before the guard owning the callback on
+            // every path: on success both go to the `Input`, whose destructor
+            // drops the `StreamIo` first; on a failed open the context is
+            // already freed, and `custom_io` drops before `interrupt`, the
+            // parameter declared ahead of it.
             custom_io.set_interrupt(it.interrupt);
         }
         (*ps).pb = custom_io.as_mut_ptr();

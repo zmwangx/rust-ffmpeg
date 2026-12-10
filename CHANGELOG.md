@@ -1,6 +1,9 @@
 Unreleased
 ----------
 
+- `StreamIo::set_interrupt` is public (`unsafe`), so a caller that opens a
+  custom-I/O format context itself can mirror its interrupt callback into the
+  I/O callbacks, as `input_from_stream_with_interrupt` does.
 - Fix unsound `Send` impls: replace the non-atomic `Rc` keep-alive shared by
   format contexts and stream-derived `codec::{Context, Parameters}` with
   `Arc`. Breaking for the unsafe `wrap`/`destructor` signatures.
